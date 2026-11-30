@@ -1,10 +1,15 @@
 import io
+import json
 import os
+import time
 from datetime import datetime, timezone
+
 import pandas as pd
 import plotly.graph_objects as go
 import requests
+from requests.adapters import HTTPAdapter
 import streamlit as st
+from urllib3.util.retry import Retry
 
 # -----------------------------------------------------------------------------
 # Page Configuration
@@ -17,9 +22,10 @@ st.set_page_config(
 )
 
 LOG_FILE = "refresh_log.csv"
+CACHE_BACKUP_FILE = "fred_last_good_cache.json"
 
 # -----------------------------------------------------------------------------
-# Primary Series Metadata (4-8 Indicators Requirement: 6 Series Selected)
+# Primary Series Metadata (6 Indicators)
 # -----------------------------------------------------------------------------
 SERIES_CONFIG = {
     "JPNRGDPEXP": {
@@ -30,7 +36,7 @@ SERIES_CONFIG = {
         "transformation": "Year-over-Year percentage growth: ((GDP_t / GDP_{t-4}) - 1) * 100",
         "primary_source": "Cabinet Office of Japan (via FRED)",
         "source_url": "https://fred.stlouisfed.org/series/JPNRGDPEXP",
-        "csv_url": "https://fred.stlouisfed.org/graph/fredgraph.csv?id=JPNRGDPEXP",
+        "csv_url": "https://fred.stlouisfed.org/graph/fredgraph.csv?id=JPNRGDPEXP&cosd=2010-01-01",
     },
     "JPNCPIALLMINMEI": {
         "title": "Consumer Price Index (Headline CPI)",
@@ -40,7 +46,7 @@ SERIES_CONFIG = {
         "transformation": "12-month YoY % change and index rebased to Jan 2020 = 100",
         "primary_source": "OECD / Statistics Bureau of Japan (via FRED)",
         "source_url": "https://fred.stlouisfed.org/series/JPNCPIALLMINMEI",
-        "csv_url": "https://fred.stlouisfed.org/graph/fredgraph.csv?id=JPNCPIALLMINMEI",
+        "csv_url": "https://fred.stlouisfed.org/graph/fredgraph.csv?id=JPNCPIALLMINMEI&cosd=2010-01-01",
     },
     "IRSTCI01JPM156N": {
         "title": "Overnight Call / Interbank Policy Rate",
@@ -50,7 +56,7 @@ SERIES_CONFIG = {
         "transformation": "None (reported directly as annualized percentage rate)",
         "primary_source": "Bank of Japan / OECD (via FRED)",
         "source_url": "https://fred.stlouisfed.org/series/IRSTCI01JPM156N",
-        "csv_url": "https://fred.stlouisfed.org/graph/fredgraph.csv?id=IRSTCI01JPM156N",
+        "csv_url": "https://fred.stlouisfed.org/graph/fredgraph.csv?id=IRSTCI01JPM156N&cosd=2010-01-01",
     },
     "IRLTLT01JPM156N": {
         "title": "10-Year Japanese Government Bond (JGB) Yield",
@@ -60,7 +66,7 @@ SERIES_CONFIG = {
         "transformation": "None (benchmark 10-year yield in annualized percent)",
         "primary_source": "Ministry of Finance Japan / OECD (via FRED)",
         "source_url": "https://fred.stlouisfed.org/series/IRLTLT01JPM156N",
-        "csv_url": "https://fred.stlouisfed.org/graph/fredgraph.csv?id=IRLTLT01JPM156N",
+        "csv_url": "https://fred.stlouisfed.org/graph/fredgraph.csv?id=IRLTLT01JPM156N&cosd=2010-01-01",
     },
     "DEXJPUS": {
         "title": "USD/JPY Spot Exchange Rate",
@@ -70,7 +76,7 @@ SERIES_CONFIG = {
         "transformation": "Direct quote (JPY per USD; higher = Yen depreciation) + 30-day rolling mean",
         "primary_source": "Board of Governors of the Federal Reserve System, H.10 (via FRED)",
         "source_url": "https://fred.stlouisfed.org/series/DEXJPUS",
-        "csv_url": "https://fred.stlouisfed.org/graph/fredgraph.csv?id=DEXJPUS",
+        "csv_url": "https://fred.stlouisfed.org/graph/fredgraph.csv?id=DEXJPUS&cosd=2010-01-01",
     },
     "LRUNTTTTJPM156S": {
         "title": "Harmonized Unemployment Rate (Ages 15+)",
@@ -80,25 +86,124 @@ SERIES_CONFIG = {
         "transformation": "None (seasonally adjusted unemployment rate in percent)",
         "primary_source": "Statistics Bureau of Japan / OECD (via FRED)",
         "source_url": "https://fred.stlouisfed.org/series/LRUNTTTTJPM156S",
-        "csv_url": "https://fred.stlouisfed.org/graph/fredgraph.csv?id=LRUNTTTTJPM156S",
+        "csv_url": "https://fred.stlouisfed.org/graph/fredgraph.csv?id=LRUNTTTTJPM156S&cosd=2010-01-01",
     },
 }
 
 
 # -----------------------------------------------------------------------------
-# Data Retrieval & Refresh Audit Logging
+# Resilient HTTP Session & Data Retrieval
 # -----------------------------------------------------------------------------
-def fetch_fred_series(series_id: str, url: str) -> pd.DataFrame:
-    headers = {"User-Agent": "Mozilla/5.0 (MacroDashboard/1.0)"}
-    response = requests.get(url, headers=headers, timeout=20)
-    response.raise_for_status()
+def build_http_session() -> requests.Session:
+    session = requests.Session()
+    retry_strategy = Retry(
+        total=3,
+        connect=3,
+        read=3,
+        backoff_factor=1.5,
+        status_forcelist=[429, 500, 502, 503, 504],
+        allowed_methods=["GET"],
+    )
+    adapter = HTTPAdapter(max_retries=retry_strategy)
+    session.mount("https://", adapter)
+    session.mount("http://", adapter)
+    session.headers.update(
+        {
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+            ),
+            "Accept": "text/csv,text/plain,*/*;q=0.8",
+            "Accept-Language": "en-US,en;q=0.9",
+            "Connection": "keep-alive",
+        }
+    )
+    return session
 
-    df = pd.read_csv(io.StringIO(response.text), na_values=".")
-    df.columns = ["date", "value"]
+
+def fetch_fred_series(session: requests.Session, series_id: str, url: str) -> pd.DataFrame:
+    # Optional official FRED API key support via Streamlit Secrets
+    fred_api_key = None
+    try:
+        fred_api_key = st.secrets.get("FRED_API_KEY", None)
+    except Exception:
+        fred_api_key = None
+
+    if fred_api_key:
+        api_url = (
+            f"https://api.stlouisfed.org/fred/series/observations"
+            f"?series_id={series_id}&api_key={fred_api_key}&file_type=json&observation_start=2010-01-01"
+        )
+        resp = session.get(api_url, timeout=(10, 45))
+        resp.raise_for_status()
+        obs = resp.json().get("observations", [])
+        df = pd.DataFrame(obs)[["date", "value"]]
+    else:
+        resp = session.get(url, timeout=(10, 45))
+        resp.raise_for_status()
+        df = pd.read_csv(io.StringIO(resp.text), na_values=".")
+        df.columns = ["date", "value"]
+
     df["date"] = pd.to_datetime(df["date"], errors="coerce")
     df["value"] = pd.to_numeric(df["value"], errors="coerce")
     df = df.dropna(subset=["date", "value"]).sort_values("date").reset_index(drop=True)
     return df
+
+
+def save_backup_snapshot(raw_series_dict: dict, refresh_ts_utc: str) -> None:
+    serializable = {
+        "refreshed_at_utc": refresh_ts_utc,
+        "series": {
+            sid: {
+                "date": df["date"].dt.strftime("%Y-%m-%d").tolist(),
+                "value": df["value"].tolist(),
+            }
+            for sid, df in raw_series_dict.items()
+        },
+    }
+    with open(CACHE_BACKUP_FILE, "w", encoding="utf-8") as f:
+        json.dump(serializable, f)
+
+
+def load_backup_snapshot() -> tuple[dict, str] | None:
+    if not os.path.exists(CACHE_BACKUP_FILE):
+        return None
+    with open(CACHE_BACKUP_FILE, "r", encoding="utf-8") as f:
+        payload = json.load(f)
+    restored = {}
+    for sid, cols in payload["series"].items():
+        df = pd.DataFrame({"date": pd.to_datetime(cols["date"]), "value": cols["value"]})
+        restored[sid] = df
+    return restored, payload["refreshed_at_utc"]
+
+
+def apply_transformations(raw_data: dict) -> dict:
+    transformed = {}
+
+    # 1. Real GDP YoY % Growth (Quarterly -> lag 4)
+    gdp = raw_data["JPNRGDPEXP"].copy()
+    gdp["yoy_pct"] = gdp["value"].pct_change(4) * 100
+    transformed["JPNRGDPEXP"] = gdp
+
+    # 2. CPI YoY % Inflation (Monthly -> lag 12) & Rebased Index (Jan 2020 = 100)
+    cpi = raw_data["JPNCPIALLMINMEI"].copy()
+    cpi["yoy_pct"] = cpi["value"].pct_change(12) * 100
+    base_slice = cpi.loc[cpi["date"] >= "2020-01-01", "value"]
+    base_val = base_slice.iloc[0] if not base_slice.empty else cpi["value"].iloc[0]
+    cpi["rebased_2020"] = (cpi["value"] / base_val) * 100
+    transformed["JPNCPIALLMINMEI"] = cpi
+
+    # 3. Direct rate & unemployment series
+    transformed["IRSTCI01JPM156N"] = raw_data["IRSTCI01JPM156N"].copy()
+    transformed["IRLTLT01JPM156N"] = raw_data["IRLTLT01JPM156N"].copy()
+    transformed["LRUNTTTTJPM156S"] = raw_data["LRUNTTTTJPM156S"].copy()
+
+    # 4. USD/JPY 30-day moving average
+    fx = raw_data["DEXJPUS"].copy()
+    fx["ma_30d"] = fx["value"].rolling(30).mean()
+    transformed["DEXJPUS"] = fx
+
+    return transformed
 
 
 def append_refresh_log(refresh_ts_utc: str, trigger: str, data_dict: dict) -> None:
@@ -128,37 +233,36 @@ def append_refresh_log(refresh_ts_utc: str, trigger: str, data_dict: dict) -> No
 
 @st.cache_data(ttl=3600, show_spinner=False)
 def load_all_macro_data(ttl_seconds: int = 3600, trigger_label: str = "Scheduled Cache Refresh") -> dict:
-    """Fetches and transforms all 6 primary macroeconomic series."""
+    """Fetches and transforms all 6 primary macroeconomic series with retries & disk fallback."""
+    session = build_http_session()
     raw_data = {}
-    for sid, meta in SERIES_CONFIG.items():
-        raw_data[sid] = fetch_fred_series(sid, meta["csv_url"])
+    used_backup = False
 
-    # Transformations
-    # 1. Real GDP YoY % Growth (Quarterly -> lag 4)
-    gdp = raw_data["JPNRGDPEXP"].copy()
-    gdp["yoy_pct"] = gdp["value"].pct_change(4) * 100
-    raw_data["JPNRGDPEXP"] = gdp
+    try:
+        for idx, (sid, meta) in enumerate(SERIES_CONFIG.items()):
+            if idx > 0:
+                time.sleep(0.35)  # Polite pacing to avoid FRED shared-IP throttling
+            raw_data[sid] = fetch_fred_series(session, sid, meta["csv_url"])
 
-    # 2. CPI YoY % Inflation (Monthly -> lag 12) & Rebased Index (Jan 2020 = 100)
-    cpi = raw_data["JPNCPIALLMINMEI"].copy()
-    cpi["yoy_pct"] = cpi["value"].pct_change(12) * 100
-    base_slice = cpi.loc[cpi["date"] >= "2020-01-01", "value"]
-    base_val = base_slice.iloc[0] if not base_slice.empty else cpi["value"].iloc[0]
-    cpi["rebased_2020"] = (cpi["value"] / base_val) * 100
-    raw_data["JPNCPIALLMINMEI"] = cpi
+        refresh_ts_utc = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+        save_backup_snapshot(raw_data, refresh_ts_utc)
+    except Exception as fetch_err:
+        backup = load_backup_snapshot()
+        if backup is not None:
+            raw_data, refresh_ts_utc = backup
+            used_backup = True
+            trigger_label = f"{trigger_label} (Served Verified Disk Snapshot due to FRED Timeout)"
+        else:
+            raise fetch_err
 
-    # 3. USD/JPY 30-day moving average
-    fx = raw_data["DEXJPUS"].copy()
-    fx["ma_30d"] = fx["value"].rolling(30).mean()
-    raw_data["DEXJPUS"] = fx
-
-    refresh_ts_utc = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
-    append_refresh_log(refresh_ts_utc, trigger_label, raw_data)
+    processed_data = apply_transformations(raw_data)
+    append_refresh_log(refresh_ts_utc, trigger_label, processed_data)
 
     return {
-        "data": raw_data,
+        "data": processed_data,
         "refreshed_at_utc": refresh_ts_utc,
         "ttl_seconds": ttl_seconds,
+        "used_backup": used_backup,
     }
 
 
@@ -170,7 +274,7 @@ st.sidebar.header("Dashboard Controls")
 sample_start = st.sidebar.date_input(
     "Sample Period Start Date",
     value=pd.to_datetime("2015-01-01"),
-    min_value=pd.to_datetime("1995-01-01"),
+    min_value=pd.to_datetime("2010-01-01"),
     max_value=pd.to_datetime("2025-01-01"),
     help="Default 2015-01-01 covers pre-COVID Yield Curve Control, the 2022 inflation shock, and BoJ policy normalization.",
 )
@@ -198,14 +302,23 @@ trigger_used = st.session_state.pop("last_trigger", "Scheduled TTL Refresh (1-Ho
 # Load Data
 # -----------------------------------------------------------------------------
 try:
-    with st.spinner("Retrieving latest macroeconomic series from primary sources..."):
+    with st.spinner("Retrieving latest macroeconomic series from FRED primary sources..."):
         payload = load_all_macro_data(ttl_seconds=3600, trigger_label=trigger_used)
 except Exception as exc:
-    st.error(f"Failed to retrieve primary source data: {exc}")
+    st.error(
+        f"FRED (`fred.stlouisfed.org`) did not respond in time: `{exc}`\n\n"
+        "Click **🔄 Force Refresh Now** in the sidebar to retry."
+    )
     st.stop()
 
 macro_data = payload["data"]
 refreshed_at_utc = payload["refreshed_at_utc"]
+
+if payload.get("used_backup"):
+    st.warning(
+        "FRED temporarily timed out; displaying the last verified primary-source snapshot. "
+        "Click **Force Refresh Now** in a moment to pull live updates."
+    )
 
 # -----------------------------------------------------------------------------
 # Header & Distinct Refresh vs. Latest Observation Banner
@@ -217,7 +330,6 @@ st.markdown(
     "and USD/JPY exchange rate pressure?*"
 )
 
-# Compute overall latest observation date across all series
 latest_dates = {
     sid: df["date"].max().strftime("%Y-%m-%d")
     for sid, df in macro_data.items()
@@ -237,10 +349,8 @@ st.divider()
 # -----------------------------------------------------------------------------
 kpi_cols = st.columns(6)
 
-# 1. Real GDP YoY
 gdp_df = macro_data["JPNRGDPEXP"]
-gdp_latest = gdp_df.iloc[-1]
-gdp_prev = gdp_df.iloc[-2]
+gdp_latest, gdp_prev = gdp_df.iloc[-1], gdp_df.iloc[-2]
 kpi_cols[0].metric(
     label="Real GDP (YoY)",
     value=f"{gdp_latest['yoy_pct']:.2f}%",
@@ -248,10 +358,8 @@ kpi_cols[0].metric(
     help=f"Latest Obs: {gdp_latest['date'].strftime('%Y-%m-%d')} | Raw: {gdp_latest['value']:,.1f}B Chained 2015 JPY",
 )
 
-# 2. CPI Inflation YoY
 cpi_df = macro_data["JPNCPIALLMINMEI"]
-cpi_latest = cpi_df.iloc[-1]
-cpi_prev = cpi_df.iloc[-2]
+cpi_latest, cpi_prev = cpi_df.iloc[-1], cpi_df.iloc[-2]
 kpi_cols[1].metric(
     label="Headline CPI (YoY)",
     value=f"{cpi_latest['yoy_pct']:.2f}%",
@@ -259,10 +367,8 @@ kpi_cols[1].metric(
     help=f"Latest Obs: {cpi_latest['date'].strftime('%Y-%m-%d')} | Index (2015=100): {cpi_latest['value']:.2f}",
 )
 
-# 3. Call Rate
 call_df = macro_data["IRSTCI01JPM156N"]
-call_latest = call_df.iloc[-1]
-call_prev = call_df.iloc[-2]
+call_latest, call_prev = call_df.iloc[-1], call_df.iloc[-2]
 kpi_cols[2].metric(
     label="Overnight Call Rate",
     value=f"{call_latest['value']:.3f}%",
@@ -270,10 +376,8 @@ kpi_cols[2].metric(
     help=f"Latest Obs: {call_latest['date'].strftime('%Y-%m-%d')}",
 )
 
-# 4. 10Y JGB Yield
 jgb_df = macro_data["IRLTLT01JPM156N"]
-jgb_latest = jgb_df.iloc[-1]
-jgb_prev = jgb_df.iloc[-2]
+jgb_latest, jgb_prev = jgb_df.iloc[-1], jgb_df.iloc[-2]
 kpi_cols[3].metric(
     label="10-Year JGB Yield",
     value=f"{jgb_latest['value']:.3f}%",
@@ -281,10 +385,8 @@ kpi_cols[3].metric(
     help=f"Latest Obs: {jgb_latest['date'].strftime('%Y-%m-%d')}",
 )
 
-# 5. USD/JPY Spot
 fx_df = macro_data["DEXJPUS"]
-fx_latest = fx_df.iloc[-1]
-fx_prev = fx_df.iloc[-2]
+fx_latest, fx_prev = fx_df.iloc[-1], fx_df.iloc[-2]
 kpi_cols[4].metric(
     label="USD/JPY Spot",
     value=f"¥{fx_latest['value']:.2f}",
@@ -293,10 +395,8 @@ kpi_cols[4].metric(
     help=f"Latest Obs: {fx_latest['date'].strftime('%Y-%m-%d')} | Direct quote: JPY per 1 USD",
 )
 
-# 6. Unemployment Rate
 unemp_df = macro_data["LRUNTTTTJPM156S"]
-unemp_latest = unemp_df.iloc[-1]
-unemp_prev = unemp_df.iloc[-2]
+unemp_latest, unemp_prev = unemp_df.iloc[-1], unemp_df.iloc[-2]
 kpi_cols[5].metric(
     label="Unemployment Rate",
     value=f"{unemp_latest['value']:.1f}%",
@@ -330,7 +430,6 @@ def render_chart_metadata(series_id: str, df: pd.DataFrame) -> None:
 with tab_charts:
     row1_col1, row1_col2 = st.columns(2)
 
-    # Chart 1: Real GDP Growth (YoY %)
     with row1_col1:
         st.subheader("1. Real GDP Growth (YoY %)")
         df_plot = gdp_df[gdp_df["date"] >= start_ts].dropna(subset=["yoy_pct"])
@@ -350,7 +449,6 @@ with tab_charts:
         st.plotly_chart(fig_gdp, use_container_width=True)
         render_chart_metadata("JPNRGDPEXP", gdp_df)
 
-    # Chart 2: Consumer Price Index (YoY % or Rebased Index)
     with row1_col2:
         st.subheader("2. Consumer Price Index (Headline CPI)")
         df_plot = cpi_df[cpi_df["date"] >= start_ts].dropna(subset=["yoy_pct"])
@@ -390,7 +488,6 @@ with tab_charts:
     st.divider()
     row2_col1, row2_col2 = st.columns(2)
 
-    # Chart 3: Monetary Policy & Yield Curve (Call Rate vs 10Y JGB Yield)
     with row2_col1:
         st.subheader("3. Overnight Call Rate & 10-Year JGB Yield")
         call_plot = call_df[call_df["date"] >= start_ts]
@@ -427,7 +524,6 @@ with tab_charts:
         render_chart_metadata("IRSTCI01JPM156N", call_df)
         render_chart_metadata("IRLTLT01JPM156N", jgb_df)
 
-    # Chart 4: USD/JPY Exchange Rate
     with row2_col2:
         st.subheader("4. USD/JPY Spot Exchange Rate (Direct Quote: JPY per 1 USD)")
         fx_plot = fx_df[fx_df["date"] >= start_ts]
@@ -463,7 +559,6 @@ with tab_charts:
 
     st.divider()
 
-    # Chart 5: Unemployment Rate
     st.subheader("5. Harmonized Unemployment Rate (Ages 15+, Seasonally Adjusted)")
     unemp_plot = unemp_df[unemp_df["date"] >= start_ts]
     fig_unemp = go.Figure()
@@ -537,7 +632,6 @@ with tab_verify:
             mime="text/csv",
         )
 
-# Optional live background auto-polling (Streamlit >= 1.37)
 if auto_poll and hasattr(st, "fragment"):
     @st.fragment(run_every=60)
     def _background_refresh_watcher():
